@@ -1,0 +1,4 @@
+<resources>
+    <string id="AppName">Take a Pict</string>
+    <bitmap id="LauncherIcon" filename="camera.png"/>
+</resources>
