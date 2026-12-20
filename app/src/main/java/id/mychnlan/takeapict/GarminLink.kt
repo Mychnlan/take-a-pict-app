@@ -9,13 +9,24 @@ import com.garmin.android.connectiq.IQApp
 internal class GarminLink(
     context: Context,
     private val status: (String) -> Unit,
-    private val takePhoto: ((String) -> Unit) -> Unit,
+    private val runCommand: (String, (String, CameraMode?) -> Unit) -> Unit,
 ) {
+    private companion object {
+        val commands = setOf("capture", "shutter", "state", "mode_photo", "mode_video", "flip")
+    }
+
     private val context = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
     private val app = IQApp("df8fbb63a4c1494782cb7fc80253fe6e")
     private val handled = LinkedHashMap<String, String>()
     private var sdk: ConnectIQ? = null
+    private var sendToWatch: ((String) -> Unit)? = null
+
+    fun publishMode(mode: CameraMode): Boolean {
+        val send = sendToWatch ?: return false
+        send("mode:${mode.wireName}")
+        return true
+    }
 
     fun start() {
         val current = ConnectIQ.getInstance(context, ConnectIQ.IQConnectType.WIRELESS)
@@ -51,6 +62,10 @@ internal class GarminLink(
                 fail("Sambungkan Forerunner 165 di Garmin Connect, lalu mulai ulang sesi.")
                 return
             }
+            fun send(message: String) {
+                if (sdk === current) runCatching { current.sendMessage(watch, app, message, null) }
+            }
+
             // A local PRG uses the same manifest ID as its companion, without a Store listing.
             current.registerForAppEvents(watch, app) { device, source, messages, result ->
                 val message = messages?.singleOrNull() as? String
@@ -62,7 +77,9 @@ internal class GarminLink(
                     ) return@post
 
                     val fields = message.split(':')
-                    if (fields.size != 3 || fields[0] != "capture") return@post
+                    if (fields.size != 3) return@post
+                    val command = fields[0]
+                    if (command !in commands) return@post
                     val sentAt = fields[1].toLongOrNull() ?: return@post
                     if (fields[2].toLongOrNull() == null) return@post
                     val now = System.currentTimeMillis() / 1000
@@ -70,9 +87,7 @@ internal class GarminLink(
                     val requestId = fields.drop(1).joinToString(":")
 
                     fun reply(code: String) {
-                        if (sdk === current) runCatching {
-                            current.sendMessage(watch, app, "result:$requestId:$code", null)
-                        }
+                        send("result:$requestId:$code")
                     }
                     val previous = handled[requestId]
                     if (previous != null) {
@@ -81,14 +96,20 @@ internal class GarminLink(
                     }
                     handled[requestId] = "pending"
                     if (handled.size > 32) handled.remove(handled.keys.first())
-                    takePhoto { code ->
+                    runCommand(command) { code, mode ->
                         if (sdk === current) {
-                            handled[requestId] = code
-                            reply(code)
+                            val resultCode = if (command != "capture" && mode != null) {
+                                "$code:${mode.wireName}"
+                            } else {
+                                code
+                            }
+                            handled[requestId] = resultCode
+                            reply(resultCode)
                         }
                     }
                 }
             }
+            sendToWatch = ::send
             status("Sesi aktif · ${watch.friendlyName}")
         } catch (_: Exception) {
             fail("Gagal mendaftarkan jam. Cek Bluetooth dan mulai ulang sesi.")
@@ -103,6 +124,7 @@ internal class GarminLink(
     fun stop() {
         val current = sdk
         sdk = null
+        sendToWatch = null
         handled.clear()
         if (current != null) {
             runCatching { current.unregisterAllForEvents() }

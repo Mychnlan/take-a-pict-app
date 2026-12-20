@@ -7,12 +7,15 @@ import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Button
 import android.widget.TextView
 import android.widget.Toast
 import java.util.Locale
@@ -22,19 +25,26 @@ internal class ShutterService : AccessibilityService() {
         var instance: ShutterService? = null
             private set
 
-        private val shutterLabels = setOf(
-            "take photo", "take picture", "capture photo", "camera shutter", "shutter",
-            "ambil foto", "ambil gambar", "jepret",
-        )
-        private val shutterIds = setOf("shutter", "shutter_button", "shutter_button_view", "capture_button")
+        private const val MODE_SETTLE_MS = 500L
+        private val spaces = Regex("\\s+")
     }
 
     private val preferences by lazy { getSharedPreferences("shutter-calibration", MODE_PRIVATE) }
     private val windowsManager by lazy { getSystemService(WindowManager::class.java) }
     private var link: GarminLink? = null
     private var cameraPackage: String? = null
-    private var calibrationPending = false
+    private val main = Handler(Looper.getMainLooper())
+    private var refreshScheduled = false
+    private val refreshMode = Runnable {
+        refreshScheduled = false
+        cameraRoot()?.let { readMode(cameraNodes(it)) }
+    }
+    private var calibrationPending: CameraControl? = null
     private var overlay: View? = null
+    private var mode = CameraMode.PHOTO
+    private var publishedMode: CameraMode? = null
+    private var busy = false
+    private var session = 0
     var active = false
         private set
     var status = "Sesi belum aktif."
@@ -63,7 +73,7 @@ internal class ShutterService : AccessibilityService() {
             status = message
             active = message.startsWith("Menghubungkan") || message.startsWith("Sesi aktif")
             onChange?.invoke()
-        }, ::pressShutter).also { garmin ->
+        }, ::runCommand).also { garmin ->
             runCatching { garmin.start() }.onFailure {
                 stopSession()
                 status = "Garmin Connect belum siap."
@@ -74,7 +84,12 @@ internal class ShutterService : AccessibilityService() {
 
     fun stopSession() {
         removeOverlay()
-        calibrationPending = false
+        calibrationPending = null
+        cancelModeRefresh()
+        mode = CameraMode.PHOTO
+        publishedMode = null
+        busy = false
+        session++
         link?.stop()
         link = null
         cameraPackage = null
@@ -84,11 +99,11 @@ internal class ShutterService : AccessibilityService() {
         onChange?.invoke()
     }
 
-    fun calibrate(packageName: String) {
+    fun calibrate(packageName: String, control: CameraControl) {
         stopSession()
         cameraPackage = packageName
         listenTo(packageName)
-        calibrationPending = true
+        calibrationPending = control
     }
 
     private fun listenTo(targetPackage: String) {
@@ -98,48 +113,149 @@ internal class ShutterService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
-        if (!calibrationPending || event.packageName?.toString() != cameraPackage) return
-        val root = cameraRoot() ?: return
-        if (!root.isVisibleToUser || root.isPassword) return
-        calibrationPending = false
-        showCalibration(root)
+        if (event.packageName?.toString() != cameraPackage) return
+        val pending = calibrationPending
+        if (pending != null) {
+            cameraRoot() ?: return
+            calibrationPending = null
+            showCalibrationPrompt(pending)
+        } else if (active && !busy && !refreshScheduled) {
+            refreshScheduled = true
+            main.postDelayed(refreshMode, 300)
+        }
+    }
+
+    private fun cancelModeRefresh() {
+        main.removeCallbacks(refreshMode)
+        refreshScheduled = false
     }
 
     private fun cameraRoot(): AccessibilityNodeInfo? {
         if (getSystemService(KeyguardManager::class.java).isKeyguardLocked) return null
-        return rootInActiveWindow?.takeIf { it.packageName?.toString() == cameraPackage }
+        return rootInActiveWindow?.takeIf {
+            it.packageName?.toString() == cameraPackage && it.isVisibleToUser && !it.isPassword
+        }
     }
 
-    private fun pressShutter(reply: (String) -> Unit) {
-        if (!active || overlay != null || calibrationPending) {
-            reply("inactive")
+    private fun runCommand(command: String, reply: (String, CameraMode?) -> Unit) {
+        if (!active || overlay != null || calibrationPending != null) {
+            reply("inactive", null)
+            return
+        }
+        if (busy) {
+            reply("busy", null)
             return
         }
         val root = cameraRoot()
         if (root == null) {
-            reply("open_camera")
+            reply("open_camera", null)
             return
         }
 
-        val shutter = findShutter(root)
-        if (shutter != null && shutter.isClickable && shutter.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+        val nodes = cameraNodes(root)
+        val current = readMode(nodes)
+        if (command == "state") {
+            reply("ok", current)
+            return
+        }
+        val requestedMode = when (command) {
+            "mode_photo" -> CameraMode.PHOTO
+            "mode_video" -> CameraMode.VIDEO
+            else -> null
+        }
+        val recording = nodes.findControl(CameraControl.STOP_RECORDING)
+        if (recording != null && (requestedMode != null || command == "flip")) {
+            reply("recording", current)
+            return
+        }
+        if (requestedMode != null && requestedMode == current) {
+            reply("ok", current)
+            return
+        }
+
+        val control = when (requestedMode) {
+            CameraMode.PHOTO -> CameraControl.PHOTO_MODE
+            CameraMode.VIDEO -> CameraControl.VIDEO_MODE
+            null -> when {
+                command == "flip" && current == CameraMode.PHOTO -> CameraControl.FLIP_PHOTO
+                command == "flip" -> CameraControl.FLIP_VIDEO
+                current == CameraMode.PHOTO -> CameraControl.PHOTO_SHUTTER
+                recording != null -> CameraControl.STOP_RECORDING
+                else -> CameraControl.VIDEO_SHUTTER
+            }
+        }
+        val node = nodes.findControl(control)
+        val point = savedPoint(root, control)
+        val sharedShutter = if (control == CameraControl.VIDEO_SHUTTER && node == null && point == null) {
+            nodes.firstOrNull { it.controlId in CameraControl.PHOTO_SHUTTER.viewIds && !it.hasLabel(CameraControl.photoCaptureLabels) }
+        } else {
+            null
+        }
+        val commandSession = session
+        busy = true
+        cancelModeRefresh()
+        pressControl(root, node ?: sharedShutter, point) { result ->
+            if (commandSession != session) return@pressControl
+            if (result == "pressed" && requestedMode != null) {
+                main.postDelayed({
+                    if (commandSession == session) {
+                        busy = false
+                        val updatedRoot = cameraRoot()
+                        if (updatedRoot == null) {
+                            reply("open_camera", null)
+                        } else {
+                            val detected = detectMode(cameraNodes(updatedRoot))
+                            updateMode(detected ?: requestedMode)
+                            reply(if (mode == requestedMode) "ok" else "failed", mode)
+                        }
+                    }
+                }, MODE_SETTLE_MS)
+            } else {
+                busy = false
+                reply(result, mode)
+            }
+        }
+    }
+
+    private fun readMode(nodes: List<AccessibilityNodeInfo>): CameraMode {
+        updateMode(detectMode(nodes) ?: mode)
+        return mode
+    }
+
+    private fun updateMode(value: CameraMode) {
+        mode = value
+        if (publishedMode != value && link?.publishMode(value) == true) publishedMode = value
+    }
+
+    private fun detectMode(nodes: List<AccessibilityNodeInfo>): CameraMode? {
+        val selectedPhoto = nodes.any { it.isActiveTab(CameraControl.PHOTO_MODE) }
+        val selectedVideo = nodes.any { it.isActiveTab(CameraControl.VIDEO_MODE) }
+        if (selectedPhoto != selectedVideo) return if (selectedPhoto) CameraMode.PHOTO else CameraMode.VIDEO
+        val photoShutter = nodes.any { it.hasLabel(CameraControl.photoCaptureLabels) }
+        val videoShutter = nodes.findControl(CameraControl.VIDEO_SHUTTER) != null ||
+            nodes.findControl(CameraControl.STOP_RECORDING) != null
+        if (photoShutter == videoShutter) return null
+        return if (photoShutter) CameraMode.PHOTO else CameraMode.VIDEO
+    }
+
+    private fun pressControl(
+        root: AccessibilityNodeInfo,
+        node: AccessibilityNodeInfo?,
+        saved: Pair<Float, Float>?,
+        reply: (String) -> Unit,
+    ) {
+        if (node != null && node.isClickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
             reply("pressed")
             return
         }
-        val bounds = Rect()
-        shutter?.getBoundsInScreen(bounds)
-        val point = if (!bounds.isEmpty) {
+        val point = node?.let {
+            val bounds = Rect()
+            it.getBoundsInScreen(bounds)
             bounds.centerX().toFloat() to bounds.centerY().toFloat()
-        } else {
-            savedPoint(root)
-        }
-        if (point == null) {
-            reply("calibrate")
-            return
-        }
+        } ?: saved
         val rootBounds = Rect()
         root.getBoundsInScreen(rootBounds)
-        if (!rootBounds.contains(point.first.toInt(), point.second.toInt())) {
+        if (point == null || !rootBounds.contains(point.first.toInt(), point.second.toInt())) {
             reply("calibrate")
             return
         }
@@ -155,26 +271,37 @@ internal class ShutterService : AccessibilityService() {
         if (!dispatched) reply("failed")
     }
 
-    private fun findShutter(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+    private fun cameraNodes(root: AccessibilityNodeInfo): List<AccessibilityNodeInfo> {
         val candidates = ArrayDeque<AccessibilityNodeInfo>()
+        val nodes = mutableListOf<AccessibilityNodeInfo>()
+        val bounds = Rect()
         candidates.add(root)
         repeat(350) {
-            val node = candidates.removeFirstOrNull() ?: return null
+            val node = candidates.removeFirstOrNull() ?: return nodes
             if (!node.isVisibleToUser) return@repeat
-            val bounds = Rect()
             node.getBoundsInScreen(bounds)
-            if (node.isEnabled && !bounds.isEmpty &&
-                (node.contentDescription.normalized() in shutterLabels ||
-                    node.text.normalized() in shutterLabels ||
-                    node.viewIdResourceName?.substringAfterLast('/') in shutterIds)
-            ) return node
+            if (node.isEnabled && !bounds.isEmpty) nodes.add(node)
             for (index in 0 until node.childCount) node.getChild(index)?.let(candidates::addLast)
         }
-        return null
+        return nodes
     }
 
-    private fun CharSequence?.normalized(): String = this?.toString()?.trim()
-        ?.replace(Regex("\\s+"), " ")?.lowercase(Locale.ROOT).orEmpty()
+    private fun List<AccessibilityNodeInfo>.findControl(control: CameraControl): AccessibilityNodeInfo? =
+        firstOrNull { it.hasLabel(control) } ?: firstOrNull { it.controlId in control.viewIds }
+
+    private fun AccessibilityNodeInfo.isActiveTab(control: CameraControl): Boolean =
+        (isSelected || isChecked || parent?.isSelected == true) && (hasLabel(control) || controlId in control.viewIds)
+
+    private fun AccessibilityNodeInfo.hasLabel(control: CameraControl): Boolean = hasLabel(control.labels)
+
+    private fun AccessibilityNodeInfo.hasLabel(labels: Set<String>): Boolean =
+        text.normalized() in labels || contentDescription.normalized() in labels
+
+    private val AccessibilityNodeInfo.controlId: String?
+        get() = viewIdResourceName?.substringAfterLast('/')
+
+    private fun CharSequence?.normalized(): String =
+        this?.toString()?.trim()?.replace(spaces, " ")?.lowercase(Locale.ROOT).orEmpty()
 
     private fun calibrationKey(root: AccessibilityNodeInfo): String {
         val bounds = Rect()
@@ -187,19 +314,48 @@ internal class ShutterService : AccessibilityService() {
         return windowsManager.defaultDisplay.rotation
     }
 
-    private fun savedPoint(root: AccessibilityNodeInfo): Pair<Float, Float>? {
-        val key = calibrationKey(root)
+    private fun savedPoint(root: AccessibilityNodeInfo, control: CameraControl): Pair<Float, Float>? {
+        val key = calibrationKey(root, control)
         val x = preferences.getFloat("$key.x", -1f)
         val y = preferences.getFloat("$key.y", -1f)
         return if (x >= 0 && y >= 0) x to y else null
     }
 
-    private fun showCalibration(root: AccessibilityNodeInfo) {
-        val key = calibrationKey(root)
+    private fun calibrationKey(root: AccessibilityNodeInfo, control: CameraControl): String {
+        val screen = calibrationKey(root)
+        // Keep existing shutter calibrations usable for Photo mode.
+        return if (control == CameraControl.PHOTO_SHUTTER) screen else "$screen/${control.name}"
+    }
+
+    private fun showCalibrationPrompt(control: CameraControl) {
+        val prompt = Button(this).apply {
+            text = "Buka mode ${control.cameraScreen}, lalu ketuk di sini"
+            isAllCaps = false
+            setOnClickListener {
+                removeOverlay()
+                cameraRoot()?.let { showCalibration(it, control) }
+                    ?: Toast.makeText(this@ShutterService, "Buka kamera untuk kalibrasi.", Toast.LENGTH_LONG).show()
+            }
+        }
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = (resources.displayMetrics.density * 28).toInt()
+        }
+        addOverlay(prompt, params)
+    }
+
+    private fun showCalibration(root: AccessibilityNodeInfo, control: CameraControl) {
+        val key = calibrationKey(root, control)
         val bounds = Rect()
         root.getBoundsInScreen(bounds)
         val tip = TextView(this).apply {
-            text = "Ketuk tepat pada tombol shutter. Ketuk pita ini untuk batal."
+            text = "Ketuk ${control.title}. Ketuk pita ini untuk batal."
             textSize = 17f
             setTextColor(Color.WHITE)
             setShadowLayer(3f, 0f, 1f, Color.BLACK)
@@ -213,7 +369,7 @@ internal class ShutterService : AccessibilityService() {
                     val y = event.rawY
                     if (event.y >= padding * 6 && bounds.contains(x.toInt(), y.toInt())) {
                         preferences.edit().putFloat("$key.x", x).putFloat("$key.y", y).apply()
-                        Toast.makeText(this@ShutterService, "Titik shutter tersimpan. Mulai sesi untuk memotret.", Toast.LENGTH_LONG).show()
+                        Toast.makeText(this@ShutterService, "${control.title} tersimpan. Mulai sesi dari Take a Pict.", Toast.LENGTH_LONG).show()
                     }
                     removeOverlay()
                 }
@@ -227,8 +383,12 @@ internal class ShutterService : AccessibilityService() {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT,
         )
-        runCatching { windowsManager.addView(tip, params) }
-            .onSuccess { overlay = tip }
+        addOverlay(tip, params)
+    }
+
+    private fun addOverlay(view: View, params: WindowManager.LayoutParams) {
+        runCatching { windowsManager.addView(view, params) }
+            .onSuccess { overlay = view }
             .onFailure { Toast.makeText(this, "Kalibrasi tidak dapat dibuka.", Toast.LENGTH_LONG).show() }
     }
 

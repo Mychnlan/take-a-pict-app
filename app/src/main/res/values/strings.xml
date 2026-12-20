@@ -1,4 +1,4 @@
 <resources>
     <string name="app_name">Take a Pict</string>
-    <string name="accessibility_description">Menekan tombol rana kamera bawaan saat sesi aktif dan Anda menekan tombol Ambil Foto di Garmin.</string>
+    <string name="accessibility_description">Mengontrol shutter, mode foto atau video, dan pergantian kamera bawaan saat sesi Garmin aktif.</string>
 </resources>
