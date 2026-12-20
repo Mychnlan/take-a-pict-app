@@ -57,7 +57,7 @@ class MainActivity : Activity() {
             setTextColor(Color.rgb(20, 54, 47))
         })
         page.addView(TextView(this).apply {
-            text = "Buka sesi untuk mengambil foto dari Forerunner 165. Kamera bawaan menampilkan live view dan menyimpan foto."
+            text = "Kendalikan foto, video, dan kamera depan atau belakang dari Forerunner 165. Hasilnya tersimpan di kamera bawaan."
             textSize = 16f
             setPadding(0, dp(8), 0, dp(16))
         })
@@ -77,11 +77,15 @@ class MainActivity : Activity() {
                 openCamera(service, camera)
             }
         }
-        calibrationButton = button(page, "Kalibrasi tombol shutter") {
-            chooseCamera { service, camera ->
-                service.calibrate(camera.intent.component!!.packageName)
-                openCamera(service, camera)
-            }
+        calibrationButton = button(page, "Kalibrasi kontrol kamera") {
+            val controls = CameraControl.calibratable
+            AlertDialog.Builder(this).setTitle("Pilih kontrol yang akan dikalibrasi")
+                .setItems(controls.map(CameraControl::title).toTypedArray()) { _, choice ->
+                    chooseCamera { service, camera ->
+                        service.calibrate(camera.intent.component!!.packageName, controls[choice])
+                        openCamera(service, camera)
+                    }
+                }.show()
         }
         stopButton = button(page, "Akhiri sesi") { ShutterService.instance?.stopSession() }
     }

@@ -23,11 +23,16 @@ class TakeAPictApp extends Application.AppBase {
 class ShutterView extends WatchUi.View {
     private var _pending as String? = null;
     private var _timer as Timer.Timer = new Timer.Timer();
-    private var _status as String = "Buka Kamera di HP";
+    private var _mode as String? = null;
+    private var _feedback as String = "";
     private var _sendListener as ShutterSendListener? = null;
     private var _centerX as Number = 195;
-    private var _centerY as Number = 193;
-    private const BUTTON_RADIUS = 78;
+    private var _shutterY as Number = 146;
+    private var _radius as Number = 67;
+    private var _controlsY as Number = 252;
+    private var _controlOffset as Number = 61;
+    private var _controlWidth as Number = 104;
+    private var _controlHeight as Number = 52;
 
     function initialize() {
         View.initialize();
@@ -35,81 +40,158 @@ class ShutterView extends WatchUi.View {
 
     function onShow() as Void {
         Communications.registerForPhoneAppMessages(method(:onPhoneMessage));
+        send("state");
     }
 
     function onHide() as Void {
         _timer.stop();
         _pending = null;
         _sendListener = null;
-        _status = "Buka Kamera di HP";
+        _feedback = "";
+        _mode = null;
         Communications.registerForPhoneAppMessages(null);
     }
 
     function onUpdate(dc as Dc) as Void {
-        _centerX = dc.getWidth() / 2;
-        _centerY = dc.getHeight() / 2;
+        var width = dc.getWidth();
+        var height = dc.getHeight();
+        _centerX = width / 2;
+        _shutterY = height * 37 / 100;
+        _radius = width * 17 / 100;
+        _controlsY = height * 64 / 100;
+        _controlOffset = width * 16 / 100;
+        _controlWidth = width * 28 / 100;
+        _controlHeight = height * 13 / 100;
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_BLACK);
         dc.clear();
-        dc.drawText(_centerX, 73, Graphics.FONT_SMALL, "Take a Pict",
-            Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
 
-        dc.setColor(0x5DE2B6, Graphics.COLOR_TRANSPARENT);
-        dc.drawCircle(_centerX, _centerY, BUTTON_RADIUS);
-        dc.fillCircle(_centerX, _centerY, BUTTON_RADIUS - 8);
-        dc.setColor(0x092D23, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(_centerX, _centerY, Graphics.FONT_SMALL, "Ambil Foto",
-            Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.drawCircle(_centerX, _shutterY, _radius);
+        dc.fillCircle(_centerX, _shutterY, _radius - 8);
 
+        drawControl(dc, _centerX - _controlOffset, "Mode");
+        drawControl(dc, _centerX + _controlOffset, "Flip");
+
+        var modeLabel = "--";
+        var mode = _mode;
+        if (mode != null && mode.equals("photo")) {
+            modeLabel = "Photo";
+        } else if (mode != null && mode.equals("video")) {
+            modeLabel = "Video";
+        }
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(_centerX, _centerY + 107, Graphics.FONT_TINY, _status,
+        dc.drawText(_centerX, height * 79 / 100, Graphics.FONT_TINY, "Camera mode: " + modeLabel,
+            Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+
+        dc.setColor(0xE0AD84, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(_centerX, height * 87 / 100, Graphics.FONT_XTINY, _feedback,
+            Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+    }
+
+    private function drawControl(dc as Dc, x as Number, label as String) as Void {
+        dc.setColor(0x292929, Graphics.COLOR_TRANSPARENT);
+        dc.fillRoundedRectangle(x - _controlWidth / 2, _controlsY - _controlHeight / 2,
+            _controlWidth, _controlHeight, 17);
+        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(x, _controlsY, Graphics.FONT_TINY, label,
             Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
     }
 
     function tap(x as Number, y as Number) as Boolean {
         var dx = x - _centerX;
-        var dy = y - _centerY;
-        if (dx * dx + dy * dy > BUTTON_RADIUS * BUTTON_RADIUS) {
+        var dy = y - _shutterY;
+        if (dx * dx + dy * dy <= _radius * _radius) {
+            capture();
+            return true;
+        }
+        if (y < _controlsY - _controlHeight / 2 || y > _controlsY + _controlHeight / 2) {
             return false;
         }
-        capture();
-        return true;
+        if (x >= _centerX - _controlOffset - _controlWidth / 2 &&
+            x <= _centerX - _controlOffset + _controlWidth / 2) {
+            switchMode();
+            return true;
+        }
+        if (x >= _centerX + _controlOffset - _controlWidth / 2 &&
+            x <= _centerX + _controlOffset + _controlWidth / 2) {
+            flipCamera();
+            return true;
+        }
+        return false;
     }
 
     function capture() as Void {
+        send("shutter");
+    }
+
+    function switchMode() as Void {
+        var mode = _mode;
+        send(mode != null && mode.equals("video") ? "mode_photo" : "mode_video");
+    }
+
+    function flipCamera() as Void {
+        send("flip");
+    }
+
+    private function send(command as String) as Void {
         if (_pending != null) {
             return;
         }
         var id = Time.now().value().toString() + ":" + System.getTimer().toString();
         _pending = id;
-        _status = "Mengirim...";
+        _feedback = "";
         _timer.start(method(:onTimeout), 8000, false);
         _sendListener = new ShutterSendListener(self, id);
         WatchUi.requestUpdate();
-        Communications.transmit("capture:" + id, null, _sendListener as ShutterSendListener);
+        Communications.transmit(command + ":" + id, null, _sendListener as ShutterSendListener);
     }
 
     function onPhoneMessage(message as Communications.PhoneAppMessage) as Void {
         var data = message.data;
+        if (!(data instanceof Lang.String)) {
+            return;
+        }
+        var response = data as String;
+        if (response.find("mode:") == 0) {
+            setMode(response.substring(5, response.length()) as String);
+            WatchUi.requestUpdate();
+            return;
+        }
         var id = _pending;
-        if (id == null || !(data instanceof Lang.String)) {
+        if (id == null) {
             return;
         }
         var prefix = "result:" + id + ":";
-        var response = data as String;
         if (response.find(prefix) != 0) {
             return;
         }
         var code = response.substring(prefix.length(), response.length()) as String;
-        if (code.equals("pressed")) {
-            finish("Shutter ditekan");
+        var separator = code.find(":");
+        if (separator != null) {
+            setMode(code.substring(separator + 1, code.length()) as String);
+            code = code.substring(0, separator) as String;
+        }
+        if (code.equals("pressed") || code.equals("ok")) {
+            finish("");
         } else if (code.equals("open_camera")) {
+            _mode = null;
             finish("Buka Kamera di HP");
         } else if (code.equals("calibrate")) {
             finish("Kalibrasi di HP");
         } else if (code.equals("inactive")) {
+            _mode = null;
             finish("Mulai sesi di HP");
+        } else if (code.equals("recording")) {
+            finish("Hentikan rekaman dulu");
+        } else if (code.equals("busy")) {
+            finish("Coba lagi");
         } else {
-            finish("Shutter gagal");
+            finish("Kontrol gagal");
+        }
+    }
+
+    private function setMode(mode as String) as Void {
+        if (mode.equals("photo") || mode.equals("video")) {
+            _mode = mode;
         }
     }
 
@@ -124,11 +206,11 @@ class ShutterView extends WatchUi.View {
         finish("Cek sesi di HP");
     }
 
-    private function finish(status as String) as Void {
+    private function finish(feedback as String) as Void {
         _timer.stop();
         _pending = null;
         _sendListener = null;
-        _status = status;
+        _feedback = feedback;
         WatchUi.requestUpdate();
     }
 }
@@ -149,6 +231,19 @@ class ShutterInput extends WatchUi.BehaviorDelegate {
     function onSelect() as Boolean {
         _view.capture();
         return true;
+    }
+
+    function onKey(event as KeyEvent) as Boolean {
+        var key = event.getKey();
+        if (key == WatchUi.KEY_UP) {
+            _view.switchMode();
+            return true;
+        }
+        if (key == WatchUi.KEY_DOWN) {
+            _view.flipCamera();
+            return true;
+        }
+        return false;
     }
 }
 
