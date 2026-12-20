@@ -215,11 +215,11 @@ class ShutterView extends WatchUi.View {
     }
 }
 
-class ShutterInput extends WatchUi.BehaviorDelegate {
+class ShutterInput extends WatchUi.InputDelegate {
     private var _view as ShutterView;
 
     function initialize(view as ShutterView) {
-        BehaviorDelegate.initialize();
+        InputDelegate.initialize();
         _view = view;
     }
 
@@ -228,13 +228,12 @@ class ShutterInput extends WatchUi.BehaviorDelegate {
         return _view.tap(coordinates[0], coordinates[1]);
     }
 
-    function onSelect() as Boolean {
-        _view.capture();
-        return true;
-    }
-
     function onKey(event as KeyEvent) as Boolean {
         var key = event.getKey();
+        if (key == WatchUi.KEY_ENTER || key == WatchUi.KEY_START) {
+            _view.capture();
+            return true;
+        }
         if (key == WatchUi.KEY_UP) {
             _view.switchMode();
             return true;
